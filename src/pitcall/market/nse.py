@@ -38,8 +38,13 @@ from .symbols import nse_symbol
 IST = ZoneInfo("Asia/Kolkata")
 SESSION_OPEN = (9, 15)
 SESSION_CLOSE = (15, 30)
-QUOTE_CACHE_S = 2.0
-BAR_CACHE_S = 60.0
+# Indian equities share one SmartAPI budget per client code with other apps
+# (e.g. Mitochondria), so poll gently: one bulk quote call per 5 s (0.2/s, 12/min,
+# 720/h) and candles every 3 min (20/h). Both stay under half of Angel's caps.
+QUOTE_CACHE_S = 5.0
+BAR_CACHE_S = 180.0
+RATE_COOLDOWN_S = 30.0
+RATE_LIMIT_MARKS = ("403", "429", "ab1021", "rate limit", "too many requests")
 
 INTERVALS = {"15m": "FIFTEEN_MINUTE", "1h": "ONE_HOUR", "1d": "ONE_DAY"}
 # Calendar days to look back per bar, sized so ~3000 bars come back when Angel has them.
@@ -160,6 +165,8 @@ class AngelOneFeed(_NseBase):
         self.tokens: dict[str, str] = {}
         self._quotes: dict[str, tuple[float, float]] = {}  # base -> (fetched_at, ltp)
         self._bars: dict[tuple[str, str], tuple[float, list[Bar]]] = {}
+        self._cool_until = {"quotes": 0.0, "bars": 0.0}  # after a rate-limit error
+        self._closed_quote_try = False  # one quote fetch allowed while NSE is closed
         self.started = False
 
     def now(self) -> float:
@@ -221,18 +228,41 @@ class AngelOneFeed(_NseBase):
             await self._angel.logout()
             await self._angel.aclose_http()
 
+    def _cooling(self, endpoint: str, now: float) -> bool:
+        return now < self._cool_until[endpoint]
+
+    def _note_error(self, endpoint: str, exc: AngelError, now: float) -> None:
+        if any(m in str(exc).lower() for m in RATE_LIMIT_MARKS):
+            self._cool_until[endpoint] = now + RATE_COOLDOWN_S
+
     async def _refresh_quotes(self) -> None:
         now = self.now()
+        watched = [b for b in self.watch if b in self.tokens]
+        closed = not session_state(now)[0]
+        if closed:
+            # NSE closed: prices do not move, so keep what we have. One fetch is
+            # allowed if nothing is cached yet (cold start after hours).
+            if (watched and all(b in self._quotes for b in watched)) or self._closed_quote_try:
+                return
+        else:
+            self._closed_quote_try = False
         fresh = [b for b in self.watch if b in self._quotes and now - self._quotes[b][0] < QUOTE_CACHE_S]
-        if len(fresh) == len([b for b in self.watch if b in self.tokens]):
+        if len(fresh) == len(watched):
             return
-        tokens = [self.tokens[b] for b in self.watch if b in self.tokens]
+        if self._cooling("quotes", now):
+            return
+        tokens = [self.tokens[b] for b in watched]
         if not tokens or self._angel is None:
             return
         try:
             got = await self._angel.quotes(tokens)
         except AngelError as exc:
+            self._note_error("quotes", exc, now)
+            if closed and not self._cooling("quotes", now):
+                self._closed_quote_try = True
             raise FeedError(str(exc)) from None
+        if closed:
+            self._closed_quote_try = True
         by_token = {t: b for b, t in self.tokens.items()}
         for tok, q in got.items():
             if tok in by_token and q["ltp"] > 0:
@@ -242,7 +272,12 @@ class AngelOneFeed(_NseBase):
         base = self._check(symbol)
         if base not in self.tokens:
             raise FeedError(f"Angel One has no NSE token for {base}")
-        await self._refresh_quotes()
+        try:
+            await self._refresh_quotes()
+        except FeedError:
+            # Rate-limited: keep showing the last price rather than failing the tick.
+            if base not in self._quotes or not self._cooling("quotes", self.now()):
+                raise
         if base not in self._quotes:
             raise FeedError(f"Angel One sent no price for {base}")
         fetched, ltp = self._quotes[base]
@@ -262,8 +297,13 @@ class AngelOneFeed(_NseBase):
         key = (base, timeframe)
         cached = self._bars.get(key)
         now = self.now()
-        if cached and now - cached[0] < BAR_CACHE_S:
+        closed = not session_state(now)[0]
+        if cached and (closed or now - cached[0] < BAR_CACHE_S):
             return cached[1][-limit:]
+        if self._cooling("bars", now):
+            if cached:
+                return cached[1][-limit:]
+            raise FeedError("Angel One rate-limited candles; waiting 30 s before retrying")
         source_tf = "1h" if timeframe == "4h" else timeframe
         end = datetime.fromtimestamp(now, IST)
         start = end - timedelta(days=LOOKBACK_DAYS[timeframe])
@@ -275,6 +315,9 @@ class AngelOneFeed(_NseBase):
                 end.strftime("%Y-%m-%d %H:%M"),
             )
         except AngelError as exc:
+            self._note_error("bars", exc, now)
+            if cached and self._cooling("bars", now):
+                return cached[1][-limit:]
             raise FeedError(str(exc)) from None
         out: list[Bar] = []
         seconds = TIMEFRAMES[source_tf]

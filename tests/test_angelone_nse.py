@@ -541,3 +541,122 @@ def test_entry_refused_immediately_at_1530_10_ist(tmp_path, nse):
         await client.aclose()
 
     asyncio.run(run())
+
+
+# ---- polling budget: gentle on Angel One, spare room for other apps ----
+
+
+def _clocked_feed(tmp_path, start):
+    clock = [start]
+    feed, fake = make_angel_feed(tmp_path, start)
+    feed.now = lambda: clock[0]
+    return feed, fake, clock
+
+
+def _count(fake, name):
+    return sum(1 for _, p in fake.calls if p.endswith(name))
+
+
+def test_quote_cache_is_5s_and_below_stale_limit():
+    from pitcall.market import nse
+
+    assert nse.QUOTE_CACHE_S == 5.0
+    assert nse.BAR_CACHE_S == 180.0
+    assert nse.QUOTE_CACHE_S < Limits().stale_data_seconds
+
+
+def test_quotes_refresh_every_5s_and_bars_every_180s_in_session(tmp_path, nse):
+    feed, fake, clock = _clocked_feed(tmp_path, ist(2026, 12, 28, 11, 0))
+
+    async def run():
+        await feed.start()
+        q0 = _count(fake, "quote")
+        clock[0] += 4.9
+        await feed.quote("RELIANCE/INR")
+        assert _count(fake, "quote") == q0
+        clock[0] += 0.2
+        await feed.quote("RELIANCE/INR")
+        assert _count(fake, "quote") == q0 + 1
+        await feed.bars("TCS/INR", "1h")
+        b0 = _count(fake, "getCandleData")
+        clock[0] += 179
+        await feed.bars("TCS/INR", "1h")
+        assert _count(fake, "getCandleData") == b0
+        clock[0] += 2
+        await feed.bars("TCS/INR", "1h")
+        assert _count(fake, "getCandleData") == b0 + 1
+        await feed.close()
+
+    asyncio.run(run())
+
+
+def test_no_polling_outside_nse_hours_once_cached(tmp_path, nse):
+    feed, fake, clock = _clocked_feed(tmp_path, ist(2026, 12, 27, 18, 0))  # Sunday
+
+    async def run():
+        await feed.start()  # cold start after hours: the one allowed fetch
+        q0, = (_count(fake, "quote"),)
+        assert q0 == 1
+        await feed.bars("TCS/INR", "1h")
+        b0 = _count(fake, "getCandleData")
+        assert b0 == 1
+        for _ in range(5):
+            clock[0] += 600
+            await feed.quote("RELIANCE/INR")
+            await feed.bars("TCS/INR", "1h")
+        assert _count(fake, "quote") == q0
+        assert _count(fake, "getCandleData") == b0
+        await feed.close()
+
+    asyncio.run(run())
+
+
+def test_rate_limit_cooldown_stops_immediate_retry(tmp_path, nse):
+    from pitcall.market.base import FeedError
+
+    feed, fake, clock = _clocked_feed(tmp_path, ist(2026, 12, 28, 11, 0))
+    state = {"fail": False}
+    inner = fake.__call__
+
+    def handler(req):
+        if state["fail"] and (req.url.path.endswith("quote") or req.url.path.endswith("getCandleData")):
+            fake.calls.append((req.method, req.url.path))
+            return httpx.Response(403, json={"status": False, "errorcode": "AB1021"})
+        return inner(req)
+
+    feed._client = feed._angel._client = mock_client(handler)
+
+    async def run():
+        await feed.start()
+        await feed.bars("TCS/INR", "1h")
+        state["fail"] = True
+        clock[0] += 200
+        q = await feed.quote("RELIANCE/INR")  # hits the 403, serves the cached price
+        assert q.price == 1410.0
+        bars = await feed.bars("TCS/INR", "1h")  # hits the 403, serves cached bars
+        assert bars
+        q1, b1 = _count(fake, "quote"), _count(fake, "getCandleData")
+        for _ in range(5):
+            clock[0] += 1
+            await feed.quote("RELIANCE/INR")
+            await feed.bars("TCS/INR", "1h")
+        assert _count(fake, "quote") == q1 and _count(fake, "getCandleData") == b1
+        clock[0] += 30
+        await feed.quote("RELIANCE/INR")
+        assert _count(fake, "quote") == q1 + 1  # cooldown over, one retry
+        await feed.close()
+
+    asyncio.run(run())
+
+    # Nothing cached and rate-limited: a FeedError, and still no hammering.
+    feed2, fake2, clock2 = _clocked_feed(tmp_path, ist(2026, 12, 28, 11, 0))
+
+    async def run2():
+        await feed2.start()
+        feed2._bars.clear()
+        feed2._cool_until["bars"] = clock2[0] + 30
+        with pytest.raises(FeedError):
+            await feed2.bars("INFY/INR", "1h")
+        assert _count(fake2, "getCandleData") == 0
+
+    asyncio.run(run2())
