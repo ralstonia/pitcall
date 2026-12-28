@@ -12,3 +12,10 @@ dist/
 .env.*
 !.env.example
 .DS_Store
+
+# local holdings lists for the NSE paper mode: never commit
+holdings*.yaml
+holdings*.yml
+holdings*.json
+*.holdings.yaml
+*.holdings.json

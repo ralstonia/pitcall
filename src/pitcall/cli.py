@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import webbrowser
@@ -65,9 +66,80 @@ def _stt(cfg: Config):
     return connect(cfg.stt, cfg)
 
 
+NSE_FEEDS = ("angelone", "nse-sim")
+
+# Defaults for the NSE paper account, written once into its own folder. A
+# holdings book often has more than 5 names, and one holding can be most of it.
+NSE_LIMITS = {
+    "max_open_positions": "40",
+    "max_position_pct": "100",
+    "fee_bps": "3",
+    "slippage_bps": "5",
+}
+
+
+def _nse_home_and_limits(cfg: Config) -> None:
+    """Keep the NSE paper trial apart from the crypto paper account, and give
+    it limits that fit a holdings book (only when no limits file exists yet)."""
+    if cfg.feed not in NSE_FEEDS:
+        return
+    from .market.symbols import set_market
+
+    set_market("nse")
+    if not cfg.home and not os.environ.get("PITCALL_HOME"):
+        cfg.home = str(Path.home() / ".pitcall" / "angelone-paper")
+    home = cfg.home_path()
+    path = home / LIMITS_FILE
+    if path.exists():
+        return
+    from .risk.limits import default_text
+
+    lines = []
+    for line in default_text().splitlines():
+        key = line.split(":", 1)[0].strip()
+        if key in NSE_LIMITS and not line.lstrip().startswith("#"):
+            comment = line.split("#", 1)[1] if "#" in line else ""
+            line = f"{key}: {NSE_LIMITS[key]}" + (f"  #{comment}" if comment else "")
+        lines.append(line)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(
+        "# NSE paper mode (Angel One holdings). Paper money in INR.\n"
+        + "\n".join(lines).replace("# paper money, USD.", "# paper money, INR.")
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _saved_position_symbols(home: Path) -> list[str]:
+    path = home / ACCOUNT_FILE
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        positions = data.get("positions") or {}
+        return [s.split("/", 1)[0].upper() for s in positions if isinstance(s, str)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
 async def _desk(cfg: Config, args) -> tuple[Desk, str]:
-    feed, note = await make_feed(cfg.feed, sim_speed=args.sim_speed)
-    return Desk(feed, cfg.home_path(), model=_model(cfg), timeframe=cfg.timeframe), note
+    _nse_home_and_limits(cfg)
+    feed, note = await make_feed(
+        cfg.feed,
+        sim_speed=args.sim_speed,
+        holdings_file=getattr(args, "holdings_file", None),
+        cache_dir=Path.home() / ".pitcall",
+        extra_symbols=_saved_position_symbols(cfg.home_path()),
+    )
+    desk = Desk(
+        feed, cfg.home_path(), model=_model(cfg), timeframe=cfg.timeframe, paper_cash=getattr(args, "paper_cash", None)
+    )
+    if desk.seed_note:
+        note = f"{note} {desk.seed_note}"
+    status = desk._market_status()
+    if status and not status.get("open"):
+        note = f"{note} {status['text']}: prices are the last traded prices, and new entries wait for the next session."
+    return desk, note
 
 
 # ---- commands ----
@@ -149,6 +221,9 @@ def cmd_status(cfg: Config, args) -> int:
         desk, note = await _desk(cfg, args)
         snap = await desk.snapshot()
         print(note)
+        market = snap.get("market")
+        if market:
+            print(market["text"])
         print(f"Equity     {words.usd(snap['equity'])}  (started at {words.usd(snap['starting_equity'])})")
         print(
             f"Today      {snap['day_pnl_pct']:+.2f}%   this week {snap['week_pnl_pct']:+.2f}%   below peak {snap['drawdown_pct']:.1f}%"
@@ -163,7 +238,7 @@ def cmd_status(cfg: Config, args) -> int:
         for p in snap["positions"]:
             r_now = f"  {p['r']:+.1f}R" if p["r"] is not None else ""
             print(
-                f"  {p['side']:<5} {words.qty(p['qty'])} {p['symbol']}  entry {words.price(p['avg_price'])}  "
+                f"  {p['side']:<5} {words.qty(p['qty'])} {p['symbol'].split('/')[0] if snap.get('currency') == 'INR' else p['symbol']}  entry {words.price(p['avg_price'])}  "
                 f"now {words.price(p['price'])}  stop {words.price(p['stop']) if p['stop'] else 'none'}  "
                 f"{words.usd(p['pnl'])}{r_now}"
             )
@@ -175,6 +250,8 @@ def cmd_status(cfg: Config, args) -> int:
 def cmd_journal(cfg: Config, args) -> int:
     from .journal import Journal
 
+    _nse_home_and_limits(cfg)
+
     journal = Journal(cfg.home_path() / JOURNAL_FILE)
     rows = journal.tail(args.n, types=("heard", "command", "verdict", "fill", "trade", "nudge", "halt", "resume"))
     if not rows:
@@ -183,7 +260,12 @@ def cmd_journal(cfg: Config, args) -> int:
     import datetime as dt
 
     for r in rows:
-        when = dt.datetime.fromtimestamp(r["t"], dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
+        from zoneinfo import ZoneInfo
+
+        from .market.symbols import is_nse
+
+        tz = ZoneInfo("Asia/Kolkata") if is_nse() else dt.timezone.utc
+        when = dt.datetime.fromtimestamp(r["t"], tz).strftime("%Y-%m-%d %H:%M") + (" IST" if is_nse() else "")
         kind = r["type"]
         if kind == "heard":
             text = r["text"]
@@ -202,7 +284,40 @@ def cmd_journal(cfg: Config, args) -> int:
     return 0
 
 
+async def _nse_feed_check(cfg: Config, args, line) -> None:
+    if cfg.feed == "angelone":
+        from .angelone import ENV, KEYCHAIN, credential_sources
+
+        sources = credential_sources()
+        missing = [k for k, v in sources.items() if not v]
+        if missing:
+            line(
+                False if not args.holdings_file else None,
+                "Angel One credentials: missing "
+                + ", ".join(ENV[k] for k in missing)
+                + " (environment), or Keychain "
+                + ", ".join(KEYCHAIN[k] for k in missing),
+            )
+        else:
+            line(True, "Angel One credentials: found in " + ", ".join(sorted({v for v in sources.values()})))
+    try:
+        desk, note = await _desk(cfg, args)
+    except (FeedError, ValueError) as exc:
+        line(False, f"prices: {cfg.feed} does not answer: {exc}")
+        return
+    line(True, f"prices: {note}")
+    snap = await desk.snapshot()
+    line(
+        None,
+        f"paper account: equity {words.usd(snap['equity'])}, cash {words.usd(snap['cash'])}, {len(snap['positions'])} positions",
+    )
+    close = getattr(desk.feed, "close", None)
+    if close:
+        await close()
+
+
 def cmd_doctor(cfg: Config, args) -> int:
+    _nse_home_and_limits(cfg)
     home = cfg.home_path()
     problems = 0
 
@@ -228,6 +343,9 @@ def cmd_doctor(cfg: Config, args) -> int:
     )
 
     async def feed_check() -> None:
+        if cfg.feed in NSE_FEEDS:
+            await _nse_feed_check(cfg, args, line)
+            return
         feed, note = await make_feed(cfg.feed, sim_speed=args.sim_speed)
         if feed.simulated and cfg.feed == "auto":
             line(None, f"prices: {note}")
@@ -274,6 +392,7 @@ def cmd_doctor(cfg: Config, args) -> int:
 
 
 def cmd_reset(cfg: Config, args) -> int:
+    _nse_home_and_limits(cfg)
     home = cfg.home_path()
     if not args.yes:
         print(f"This deletes the paper account and journal in {home}. Your risk limits stay. Run again with --yes.")
@@ -291,6 +410,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pitcall", description="Talk, it trades. A voice trading desk on a paper account.")
     p.add_argument("--version", action="version", version=f"pitcall {__version__}")
     p.add_argument("--feed", choices=FEEDS, help="price feed (default: auto = live public prices, else the simulator)")
+    p.add_argument(
+        "--holdings-file", help="NSE paper mode: read holdings from this local JSON/YAML file instead of Angel One"
+    )
+    p.add_argument(
+        "--paper-cash",
+        type=float,
+        help="NSE paper mode: paper cash beside the holdings (default: Angel One available cash, else 0)",
+    )
     p.add_argument("--sim-speed", type=float, default=60.0, help="how fast the simulated clock runs (default 60)")
     p.add_argument(
         "--model", help="model for free-form speech, e.g. openrouter:<model>, anthropic:<model>, ollama:<model>"

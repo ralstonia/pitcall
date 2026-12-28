@@ -95,6 +95,8 @@ def check_order(
     recent: list[tuple[float, str, str, float]] | None = None,
     now: float = 0.0,
     limits_error: str = "",
+    market_open: bool = True,
+    market_status: str = "",
 ) -> Verdict:
     """`recent` is the (time, symbol, side, qty) of orders already accepted,
     for the duplicate check. `limits` is None when the limits file is broken
@@ -131,6 +133,11 @@ def check_order(
         "allowed_symbols",
         not limits.allowed_symbols or intent.symbol in limits.allowed_symbols,
         f"{intent.symbol} is not on your allowed list",
+    )
+    add(
+        "market_open",
+        market_open,
+        market_status or "the market is closed; new entries wait for the next session",
     )
     add(
         "stale_data_seconds",

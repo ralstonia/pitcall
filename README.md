@@ -251,6 +251,66 @@ Where things plug in:
 
 If you build something others could use, a pull request is welcome. The rules that keep it safe to run are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## 🇮🇳 Angel One / NSE paper mode
+
+Pitcall on your NSE holdings, the way it would work live, but every order,
+fill, stop and target lands on Pitcall's paper account and paper journal.
+Angel One's SmartAPI is used **read-only**: login, holdings, funds, last
+traded prices and candles. There is no order route in the code, and a test
+fails if one appears.
+
+```bash
+pitcall --feed angelone              # cockpit on your current Angel One holdings
+pitcall --feed angelone doctor       # credentials found? holdings read? (never prints a secret)
+pitcall --feed angelone status
+pitcall --feed angelone journal
+```
+
+What it does at startup:
+
+- Reads your equity holdings from Angel One (`getAllHolding`). Those shares become
+  the watchlist, and a fresh paper account starts holding them at their
+  quantity and average buy price, plus paper cash (Angel One's available cash,
+  or `--paper-cash N`). Later starts keep the saved paper account.
+- Looks up NSE tokens in Angel One's public scrip master (cached for a day in
+  `~/.pitcall/OpenAPIScripMaster.json`), then polls last traded prices
+  (`market/v1/quote`) and loads 15m, 1h or 1d candles (`getCandleData`), so the
+  chart, ATR stops, setup names and base rates work as in the crypto mode.
+- Keeps this trial apart: the account, journal and limits live in
+  `~/.pitcall/angelone-paper` unless you pass `--home`. Its first limits file
+  allows up to 40 open positions and one position up to 100% of the account.
+
+NSE differences: shares are `SYMBOL/INR`, quantities are whole shares, money is
+shown in rupees (₹1,20,400), the account is long only (delivery holdings
+cannot be shorted overnight), the trading day rolls at IST midnight, and
+journal times are printed in IST. Outside NSE hours (weekdays 09:15-15:30 IST)
+the cockpit says the market is closed and prices count as stale, so new
+entries are refused until the next session. Exchange holidays are not listed.
+
+Say things like: `buy RELIANCE`, `buy TCS risk 0.5%`, `buy INFY inr 10000`,
+`buy 5 shares of ITC`, `close half my HDFCBANK`, `brief ITC`, `sell TCS`.
+
+Credentials are read at runtime, never written anywhere:
+
+| Credential | Environment variable | macOS Keychain item (same as mitochondria) |
+|---|---|---|
+| SmartAPI key | `ANGEL_API_KEY` | `mitochondria.angel.api_key` |
+| Client code | `ANGEL_CLIENT_CODE` | `mitochondria.angel.client_code` |
+| MPIN | `ANGEL_MPIN` | `mitochondria.angel.mpin` |
+| TOTP secret | `ANGEL_TOTP_SECRET` | `mitochondria.angel.totp_secret` |
+
+On a Mac where mitochondria's Keychain items exist, nothing needs exporting.
+
+Offline, without Angel One credentials, the same flow runs on made-up prices:
+
+```bash
+pitcall --feed nse-sim --holdings-file ~/holdings.yaml status
+```
+
+`--holdings-file` (JSON or YAML, keep it outside the repo) also works with
+`--feed angelone` to use your own list instead of the live holdings read; prices
+still come from Angel One.
+
 ## ⚖️ License
 
 MIT © [@RitOnchain](https://x.com/RitOnchain). See [LICENSE](LICENSE). Use it, change it, ship it, sell what you build on it; keep the licence text with your copy.
