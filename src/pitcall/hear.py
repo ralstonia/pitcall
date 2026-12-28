@@ -149,7 +149,7 @@ def normalize(text: str) -> str:
     t = re.sub(r"(?:₹|\brs\.?|\binr\b)\s*(\d[\d,]*(?:\.\d+)?k?)", r"\1 rupees", t)
     t = re.sub(r"(\d)\s*(?:lakhs?|lacs?)\b", r"\1 lakh", t)
     t = re.sub(r"(\d+(?:\.\d+)?)\s*lakh\b", lambda m: _fmt(float(m.group(1)) * 100000), t)
-    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)  # 95,000 -> 95000
+    t = re.sub(r"\b\d{1,3}(?:,\d{2,3})*,\d{3}(?:\.\d+)?(?=[kK]?\b)", lambda m: m.group(0).replace(",", ""), t)  # 95,000 / 1,20,000 -> 95000 / 120000
     t = re.sub(r"(\d+(?:\.\d+)?)\s*k\b", lambda m: _fmt(float(m.group(1)) * 1000), t)  # 95k -> 95000
     t = t.replace("%", " percent ")
     t = re.sub(r"\ba\.?t\.?r\.?s?\b", "atr", t)

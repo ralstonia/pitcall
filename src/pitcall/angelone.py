@@ -31,6 +31,7 @@ The TOTP code is computed locally (RFC 6238).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -235,6 +236,7 @@ class ReadOnlyAngel:
         self._creds = credentials
         self._client = client
         self._own = client is None
+        self._client_loop = None
         self._token = ""
         self._api_key = ""
         self._now = now
@@ -248,13 +250,25 @@ class ReadOnlyAngel:
 
     async def __aexit__(self, *exc):
         await self.logout()
-        if self._own and self._client is not None:
-            await self._client.aclose()
+        await self.aclose_http()
         return False
 
+    async def aclose_http(self) -> None:
+        """Close the owned HTTP client so a later event loop opens a fresh pool."""
+        if self._own and self._client is not None:
+            client = self._client
+            self._client = None
+            self._client_loop = None
+            await client.aclose()
+
     def _http(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._own and self._client is not None and self._client_loop is not loop:
+            self._client = None
+            self._client_loop = None
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(TIMEOUT_S, connect=5.0), follow_redirects=False)
+            self._client_loop = loop
         return self._client
 
     def _headers(self, auth: bool) -> dict[str, str]:

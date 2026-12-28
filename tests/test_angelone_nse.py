@@ -366,3 +366,178 @@ def test_nse_sim_needs_a_holdings_file():
 
     with pytest.raises(FeedError):
         NseSimFeed()
+
+
+# ---- regression tests for Codex review findings ----
+
+
+def test_angel_http_client_recovers_across_event_loops(tmp_path):
+    angel = ReadOnlyAngel(credentials=CREDS)
+    loops = []
+
+    async def first():
+        c1 = angel._http()
+        loops.append(angel._client_loop)
+        await angel.aclose_http()
+        assert angel._client is None
+        return c1
+
+    c1 = asyncio.run(first())
+
+    async def second():
+        c2 = angel._http()
+        assert c2 is not c1
+        assert angel._client_loop is asyncio.get_running_loop()
+        assert angel._client_loop is not loops[0]
+        await angel.aclose_http()
+
+    asyncio.run(second())
+
+
+def test_seed_holdings_peak_uses_marked_equity_not_cost(tmp_path, nse):
+    t = ist(2026, 12, 28, 11, 0)
+    fake = FakeAngel(t)
+    # Historical average price 2000 vs current LTP 1410 (-29.5%, past 15% kill switch).
+    f = tmp_path / "h.yaml"
+    f.write_text("cash: 10000\nholdings:\n  - {symbol: RELIANCE, quantity: 10, average_price: 2000}\n")
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+        angel = ReadOnlyAngel(CREDS, client=client, now=lambda: t)
+        feed = AngelOneFeed(holdings_file=str(f), cache_dir=tmp_path, client=client, angel=angel)
+        feed.now = lambda: t
+        await feed.start()
+        desk = Desk(feed, tmp_path / "home", limits=Limits(max_open_positions=40, max_position_pct=100))
+        pos = desk.broker.position("RELIANCE/INR")
+        assert pos is not None and pos.avg_price == 2000.0
+        # Peak starts at current marked equity (10 * 1410 + 10000 = 24100), not historical cost (30000).
+        assert desk.broker.account.peak_equity == pytest.approx(24100.0)
+        view, _, equity = await desk._account("RELIANCE/INR")
+        assert equity == pytest.approx(24100.0)
+        assert view.drawdown_pct == pytest.approx(0.0)
+        assert not desk.broker.account.halted
+        await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_saved_paper_positions_remain_in_watchlist_after_real_sale(tmp_path, nse):
+    t = ist(2026, 12, 28, 11, 0)
+    fake = FakeAngel(t)
+    # Real holdings are empty (sold all real shares), but HDFCBANK is still open in saved paper account.
+    empty_file = tmp_path / "empty.yaml"
+    empty_file.write_text("cash: 0\nholdings: []\n")
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+        angel = ReadOnlyAngel(CREDS, client=client, now=lambda: t)
+        feed = AngelOneFeed(
+            holdings_file=str(empty_file),
+            cache_dir=tmp_path,
+            client=client,
+            angel=angel,
+            extra_symbols=["HDFCBANK/INR"],
+        )
+        feed.now = lambda: t
+        await feed.start()
+        assert feed.watch == ["HDFCBANK"]
+        assert feed.tokens["HDFCBANK"] == "1333"
+        q = await feed.quote("HDFCBANK/INR")
+        assert q.price == pytest.approx(1650.0)
+        await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_seed_holdings_uses_prefetched_quote_when_average_missing(tmp_path, nse):
+    t = ist(2026, 12, 28, 11, 0)
+    fake = FakeAngel(t)
+    f = tmp_path / "no_avg.yaml"
+    f.write_text("cash: 5000\nholdings:\n  - {symbol: RELIANCE, quantity: 5}\n")
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+        angel = ReadOnlyAngel(CREDS, client=client, now=lambda: t)
+        feed = AngelOneFeed(holdings_file=str(f), cache_dir=tmp_path, client=client, angel=angel)
+        feed.now = lambda: t
+        await feed.start()
+        desk = Desk(feed, tmp_path / "home", limits=Limits(max_open_positions=40, max_position_pct=100))
+        pos = desk.broker.position("RELIANCE/INR")
+        assert pos is not None and pos.qty == 5 and pos.avg_price == pytest.approx(1410.0)
+        await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_seed_holdings_fails_explicitly_when_no_price(tmp_path, nse):
+    from pitcall.market.base import FeedError
+    from pitcall.market.nse import HoldingSet
+    from pitcall.angelone import Holding
+
+    class EmptyQuoteFeed:
+        name = "angelone"
+        simulated = False
+        currency = "INR"
+        market = "nse"
+        long_only = True
+        book = HoldingSet([Holding("RELIANCE", 5, None)], 5000.0, "test")
+
+        def symbols(self):
+            return ["RELIANCE/INR"]
+
+        def now(self):
+            return ist(2026, 12, 28, 11, 0)
+
+    with pytest.raises(FeedError, match="RELIANCE"):
+        Desk(EmptyQuoteFeed(), tmp_path / "home", limits=Limits(max_open_positions=40, max_position_pct=100))
+
+
+def test_indian_grouped_rupee_amounts(nse):
+    ctx = Context(chart_symbol="MRF/INR", positions={"MRF/INR": 1}, known=["MRF/INR", "RELIANCE/INR"])
+    assert understand("set stop MRF at ₹1,20,000", ctx).line == "stop MRF 120000"
+    assert understand("buy RELIANCE for ₹1,20,000", ctx).line == "buy RELIANCE inr 120000"
+    assert understand("set stop MRF at ₹12,34,567.50", ctx).line == "stop MRF 1234567.5"
+
+
+def test_entry_refused_immediately_at_1530_10_ist(tmp_path, nse):
+    from pitcall.risk.gate import AccountView, OrderIntent, check_order
+
+    # 15:30:10 IST: only 10 seconds after close, well within stale_data_seconds=30.
+    t_after_close = datetime(2026, 12, 28, 15, 30, 10, tzinfo=IST).timestamp()
+    fake = FakeAngel(t_after_close)
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+        angel = ReadOnlyAngel(CREDS, client=client, now=lambda: t_after_close)
+        feed = AngelOneFeed(cache_dir=tmp_path, client=client, angel=angel)
+        feed.now = lambda: t_after_close
+        await feed.start()
+        status = feed.market_status()
+        assert status["open"] is False
+        q = await feed.quote("RELIANCE/INR")
+        assert t_after_close - q.t == pytest.approx(10.0)
+        intent = OrderIntent("1", "RELIANCE/INR", "buy", 1.0, q.price, stop=q.price * 0.98)
+        acct = AccountView(equity=100000.0, gross_exposure=0.0, net_exposure=0.0, open_risk=0.0, open_positions=0)
+        verdict = check_order(
+            intent,
+            acct,
+            Limits(max_open_positions=40, max_position_pct=100),
+            quote_age=t_after_close - q.t,
+            market_open=status["open"],
+            market_status=status["text"],
+        )
+        assert verdict.action == "deny"
+        assert any(c.name == "market_open" and not c.ok for c in verdict.checks)
+        # Reduce-only exit still passes even when market_open is False.
+        exit_verdict = check_order(
+            OrderIntent("2", "RELIANCE/INR", "sell", 1.0, q.price, reduce_only=True),
+            acct,
+            Limits(max_open_positions=40, max_position_pct=100),
+            quote_age=t_after_close - q.t,
+            market_open=False,
+            market_status=status["text"],
+        )
+        assert exit_verdict.action == "allow"
+        await client.aclose()
+
+    asyncio.run(run())

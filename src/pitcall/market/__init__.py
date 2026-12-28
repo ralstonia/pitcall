@@ -14,7 +14,11 @@ NSE_FEEDS = ("angelone", "nse-sim")
 
 
 async def make_feed(
-    name: str = "auto", sim_speed: float = 60.0, holdings_file: str | None = None, cache_dir=None
+    name: str = "auto",
+    sim_speed: float = 60.0,
+    holdings_file: str | None = None,
+    cache_dir=None,
+    extra_symbols: list[str] | None = None,
 ) -> tuple[Feed, str]:
     """The feed and a plain-words note about what was chosen.
 
@@ -26,12 +30,12 @@ async def make_feed(
     if name == "angelone":
         from .nse import AngelOneFeed
 
-        feed = AngelOneFeed(holdings_file=holdings_file, cache_dir=cache_dir)
+        feed = AngelOneFeed(holdings_file=holdings_file, cache_dir=cache_dir, extra_symbols=extra_symbols)
         return feed, await feed.start()
     if name == "nse-sim":
         from .nse import NseSimFeed
 
-        feed = NseSimFeed(holdings_file=holdings_file, speed=sim_speed)
+        feed = NseSimFeed(holdings_file=holdings_file, speed=sim_speed, extra_symbols=extra_symbols)
         return feed, (
             f"Simulated NSE prices for {len(feed.watch)} shares from {feed.book.source}, {sim_speed:g}x speed. "
             "Prices are made up. Every trade is on the paper account."

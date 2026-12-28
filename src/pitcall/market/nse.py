@@ -128,7 +128,8 @@ class _NseBase:
         return [nse_symbol(s) for s in self.watch]
 
     def market_status(self) -> dict:
-        is_open, text = session_state(time.time())
+        t = self.now() if hasattr(self, "now") else time.time()
+        is_open, text = session_state(t)
         return {"open": is_open, "text": text}
 
     def _check(self, symbol: str) -> str:
@@ -148,12 +149,14 @@ class AngelOneFeed(_NseBase):
         cache_dir: Path | None = None,
         client: httpx.AsyncClient | None = None,
         angel: ReadOnlyAngel | None = None,
+        extra_symbols: list[str] | None = None,
     ):
         super().__init__()
         self.holdings_file = holdings_file
         self.cache_dir = cache_dir or Path.home() / ".pitcall"
         self._client = client
         self._angel = angel
+        self.extra_symbols = [s.split("/", 1)[0].upper() for s in (extra_symbols or []) if s]
         self.tokens: dict[str, str] = {}
         self._quotes: dict[str, tuple[float, float]] = {}  # base -> (fetched_at, ltp)
         self._bars: dict[tuple[str, str], tuple[float, list[Bar]]] = {}
@@ -184,6 +187,9 @@ class AngelOneFeed(_NseBase):
         for h in self.book.holdings:
             if h.symbol not in self.watch:
                 self.watch.append(h.symbol)
+        for sym in self.extra_symbols:
+            if sym not in self.watch:
+                self.watch.append(sym)
         if not self.watch:
             raise FeedError("no equity holdings found, so the NSE watchlist is empty")
         master = await load_scrip_master(self.cache_dir, self._client)
@@ -194,6 +200,11 @@ class AngelOneFeed(_NseBase):
         missing = [s for s in self.watch if s not in self.tokens]
         if missing:
             self.notes.append("no NSE token for " + ", ".join(missing))
+        try:
+            await self._refresh_quotes()
+        except FeedError:
+            pass
+        await angel.aclose_http()
         self.started = True
         src = self.book.source
         return (
@@ -202,9 +213,13 @@ class AngelOneFeed(_NseBase):
             + (" Note: " + "; ".join(self.notes) + "." if self.notes else "")
         )
 
+    def seed_prices(self) -> dict[str, float]:
+        return {nse_symbol(b): ltp for b, (_, ltp) in self._quotes.items() if ltp > 0}
+
     async def close(self) -> None:
         if self._angel is not None:
             await self._angel.logout()
+            await self._angel.aclose_http()
 
     async def _refresh_quotes(self) -> None:
         now = self.now()
@@ -300,7 +315,13 @@ class NseSimFeed(_NseBase):
     name = "nse-sim"
     simulated = True
 
-    def __init__(self, holdings_file: str | None = None, symbols: list[str] | None = None, speed: float = 60.0):
+    def __init__(
+        self,
+        holdings_file: str | None = None,
+        symbols: list[str] | None = None,
+        speed: float = 60.0,
+        extra_symbols: list[str] | None = None,
+    ):
         super().__init__()
         if holdings_file:
             self.book = read_holdings_file(holdings_file)
@@ -313,8 +334,16 @@ class NseSimFeed(_NseBase):
             if h.symbol not in self.watch:
                 self.watch.append(h.symbol)
                 anchors[nse_symbol(h.symbol)] = (h.average_price or 1000.0, 0.004, 0.7)
+        for raw in extra_symbols or []:
+            sym = raw.split("/", 1)[0].upper()
+            if sym and sym not in self.watch:
+                self.watch.append(sym)
+                anchors[nse_symbol(sym)] = (1000.0, 0.004, 0.7)
         self.speed = speed
         self._sim = SimFeed(speed=speed, universe=anchors)
+
+    def seed_prices(self) -> dict[str, float]:
+        return {sym: float(spec[0]) for sym, spec in self._sim.universe.items() if spec[0] > 0}
 
     def now(self) -> float:
         return self._sim.now()

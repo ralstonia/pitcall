@@ -111,20 +111,31 @@ class Desk:
         if self.home is not None and (self.home / ACCOUNT_FILE).exists():
             return
         book = self.feed.book
+        marks = self.feed.seed_prices() if hasattr(self.feed, "seed_prices") else {}
         rows = []
+        missing_price = []
         for h in book.holdings:
+            sym = f"{h.symbol}/INR"
             avg = h.average_price
+            if not avg:
+                avg = marks.get(sym)
             if not avg:
                 q = getattr(self.feed, "_quotes", {}).get(h.symbol)
                 avg = q[1] if q else None
             if avg:
-                rows.append((f"{h.symbol}/INR", float(h.quantity), float(avg)))
+                rows.append((sym, float(h.quantity), float(avg)))
+            else:
+                missing_price.append(h.symbol)
+        if missing_price:
+            raise FeedError(
+                "cannot seed holdings without an average price or live price: " + ", ".join(missing_price)
+            )
         cash = self.paper_cash if getattr(self, "paper_cash", None) is not None else book.cash
         if cash is None:
             cash = 0.0
         if not rows:
             return
-        self.broker.seed_holdings(rows, float(cash), self.feed.now())
+        self.broker.seed_holdings(rows, float(cash), self.feed.now(), mark_prices=marks)
         self.seed_note = f"Paper account started with {len(rows)} holdings from {book.source}."
         self._log("seed", holdings=len(rows), cash=float(cash), source=book.source)
 
@@ -408,8 +419,17 @@ class Desk:
             sized_by="qty" if cmd.qty is not None else ("usd" if cmd.notional is not None else "risk"),
         )
         now = self.feed.now()
+        status = self._market_status()
         verdict = check_order(
-            intent, view, limits, quote_age=now - quote.t, warnings=len(brief.warnings), recent=self._recent, now=now
+            intent,
+            view,
+            limits,
+            quote_age=now - quote.t,
+            warnings=len(brief.warnings),
+            recent=self._recent,
+            now=now,
+            market_open=True if not status else bool(status.get("open", True)),
+            market_status=status.get("text", "") if status else "",
         )
         yield self._ev("brief", **brief.to_dict())
         yield self._ev(
@@ -473,7 +493,16 @@ class Desk:
         quote = await self._quote(intent.symbol)
         view, _, _ = await self._account(intent.symbol)
         intent.price = quote.price
-        verdict = check_order(intent, view, limits, quote_age=self.feed.now() - quote.t, limits_error=self.limits_error)
+        status = self._market_status()
+        verdict = check_order(
+            intent,
+            view,
+            limits,
+            quote_age=self.feed.now() - quote.t,
+            limits_error=self.limits_error,
+            market_open=True if not status else bool(status.get("open", True)),
+            market_status=status.get("text", "") if status else "",
+        )
         if verdict.action == "deny":
             yield self._ev(
                 "verdict", action="deny", checks=[asdict(c) for c in verdict.checks], reasons=verdict.reasons

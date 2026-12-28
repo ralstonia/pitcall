@@ -273,12 +273,22 @@ class PaperBroker:
         self.save()
         return fill, trade
 
-    def seed_holdings(self, holdings: list[tuple[str, float, float]], cash: float, t: float) -> None:
+    def seed_holdings(
+        self,
+        holdings: list[tuple[str, float, float]],
+        cash: float,
+        t: float,
+        *,
+        mark_prices: dict[str, float] | None = None,
+    ) -> None:
         """Start a new paper account holding the given (symbol, qty, avg_price)
-        rows plus cash. Only for a fresh account: an existing one is left alone."""
+        rows plus cash. Only for a fresh account: an existing one is left alone.
+        When `mark_prices` is supplied, the trial's drawdown peak and starting
+        equity use current marked value while preserving historical avg_price."""
         a = self.account
         if a.positions or a.seen_client_ids:
             raise OrderError("the paper account already exists; reset it before seeding holdings")
+        marks = mark_prices or {}
         value = 0.0
         for symbol, qty, avg in holdings:
             if not (qty > 0 and avg > 0):
@@ -292,7 +302,8 @@ class PaperBroker:
                 entry_qty=float(qty),
                 setup="angelone holding",
             )
-            value += qty * avg
+            mark = marks.get(symbol)
+            value += qty * (mark if (mark is not None and mark > 0) else avg)
         equity = value + cash
         a.cash = cash
         a.starting_equity = a.peak_equity = a.day_start_equity = a.week_start_equity = equity

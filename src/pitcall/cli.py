@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import webbrowser
@@ -109,6 +110,18 @@ def _nse_home_and_limits(cfg: Config) -> None:
     )
 
 
+def _saved_position_symbols(home: Path) -> list[str]:
+    path = home / ACCOUNT_FILE
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        positions = data.get("positions") or {}
+        return [s.split("/", 1)[0].upper() for s in positions if isinstance(s, str)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
 async def _desk(cfg: Config, args) -> tuple[Desk, str]:
     _nse_home_and_limits(cfg)
     feed, note = await make_feed(
@@ -116,6 +129,7 @@ async def _desk(cfg: Config, args) -> tuple[Desk, str]:
         sim_speed=args.sim_speed,
         holdings_file=getattr(args, "holdings_file", None),
         cache_dir=Path.home() / ".pitcall",
+        extra_symbols=_saved_position_symbols(cfg.home_path()),
     )
     desk = Desk(
         feed, cfg.home_path(), model=_model(cfg), timeframe=cfg.timeframe, paper_cash=getattr(args, "paper_cash", None)
