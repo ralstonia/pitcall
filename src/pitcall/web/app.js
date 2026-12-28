@@ -32,6 +32,10 @@
     },
     usd(x) {
       const a = Math.abs(x);
+      if (S.state && S.state.currency === "INR") {
+        const body = a.toLocaleString("en-IN", a >= 1000 ? { maximumFractionDigits: 0 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        return (x < 0 ? "-₹" : "₹") + body;
+      }
       const body = a.toLocaleString("en-US", a >= 1000 ? { maximumFractionDigits: 0 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       return (x < 0 ? "-$" : "$") + body;
     },
@@ -172,7 +176,9 @@
     const dot = $("status-dot");
     const parts = [];
     if (st.feed.simulated) { dot.className = "dot is-sim"; parts.push("Simulated market"); }
+    else if (st.market && !st.market.open) { dot.className = "dot is-sim"; parts.push(st.market.text); }
     else { dot.className = "dot is-live"; parts.push("Live prices"); }
+    if (st.market && st.market.open && st.currency === "INR" && !st.feed.simulated) parts.push(st.market.text);
     parts.push("paper account");
     if (st.model) parts.push(`model ${st.model}`);
     $("status-text").textContent = parts.join(", ");

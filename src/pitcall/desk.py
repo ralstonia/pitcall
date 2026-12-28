@@ -43,7 +43,7 @@ from .hear import Context, understand
 from .journal import FILENAME as JOURNAL_FILE
 from .journal import Journal, stats_by_setup
 from .market.base import Feed, FeedError, Quote
-from .market.symbols import base_of, spoken
+from .market.symbols import base_of, is_nse, spoken
 from .llm.base import Model, ModelError
 from .risk.gate import AccountView, OrderIntent, check_order, must_kill, size_multiplier
 from .risk.limits import FILENAME as LIMITS_FILE
@@ -70,6 +70,7 @@ class Desk:
         limits: Limits | None = None,
         timeframe: str = "1h",
         wall: Any = time.monotonic,
+        paper_cash: float | None = None,
     ):
         """`home` None keeps the account and journal in memory (tests, the demo).
         `limits` overrides the limits file (tests)."""
@@ -96,6 +97,36 @@ class Desk:
         self._quotes: dict[str, Quote] = {}
         self._daily_limit_said = ""
         self.last_brief: Brief | None = None
+        self.seed_note = ""
+        self.paper_cash = paper_cash
+        if is_nse() and getattr(feed, "book", None) is not None:
+            self._seed_from_holdings()
+
+    def _seed_from_holdings(self) -> None:
+        """NSE paper mode: a fresh paper account starts with the Angel One
+        holdings (quantity and average price) plus paper cash, so the real
+        holdings can be managed, trimmed and added to on paper."""
+        if self.broker.account.positions or self.broker.account.seen_client_ids:
+            return
+        if self.home is not None and (self.home / ACCOUNT_FILE).exists():
+            return
+        book = self.feed.book
+        rows = []
+        for h in book.holdings:
+            avg = h.average_price
+            if not avg:
+                q = getattr(self.feed, "_quotes", {}).get(h.symbol)
+                avg = q[1] if q else None
+            if avg:
+                rows.append((f"{h.symbol}/INR", float(h.quantity), float(avg)))
+        cash = self.paper_cash if getattr(self, "paper_cash", None) is not None else book.cash
+        if cash is None:
+            cash = 0.0
+        if not rows:
+            return
+        self.broker.seed_holdings(rows, float(cash), self.feed.now())
+        self.seed_note = f"Paper account started with {len(rows)} holdings from {book.source}."
+        self._log("seed", holdings=len(rows), cash=float(cash), source=book.source)
 
     # ------------------------------------------------------------------ limits
     def _load_limits(self) -> Limits | None:
@@ -295,6 +326,12 @@ class Desk:
             yield ev
 
     async def _do_short(self, cmd: Command, origin: str) -> AsyncIterator[dict[str, Any]]:
+        if is_nse():
+            yield self._say(
+                f"NSE cash holdings cannot be shorted overnight, so this paper account is long only. "
+                f"Say sell {spoken(cmd.symbol)} to trim or close what you hold."
+            )
+            return
         async for ev in self._open(cmd, "short", origin):
             yield ev
 
@@ -724,7 +761,13 @@ class Desk:
             "limits_error": self.limits_error,
             "pending": pending,
             "timeframe": self.timeframe,
+            "currency": "INR" if is_nse() else "USD",
+            "market": self._market_status(),
         }
+
+    def _market_status(self) -> dict[str, Any] | None:
+        fn = getattr(self.feed, "market_status", None)
+        return fn() if fn else None
 
     async def chart(self, symbol: str = "", limit: int = 240) -> dict[str, Any]:
         """Closed bars and the forming price for the cockpit's chart."""

@@ -52,12 +52,15 @@ class SimFeed:
         speed: float = 60.0,
         wall: Callable[[], float] = time.time,
         start: float | None = None,
+        universe: dict[str, tuple[float, float, float]] | None = None,
     ):
         """`start` is the simulated time at construction (default: the wall
         clock). Tests pass a fixed `start` and their own `wall`."""
         if speed <= 0:
             raise ValueError("speed must be positive")
         self.seed = seed
+        # symbol -> (anchor price, hourly volatility, loading on the market factor)
+        self.universe = dict(universe) if universe else UNIVERSE
         self.speed = float(speed)
         self._wall = wall
         self._wall0 = wall()
@@ -66,7 +69,7 @@ class SimFeed:
         # Keep enough history even right after a new year.
         while (self._sim0 - self._genesis) / BAR < MIN_HISTORY_BARS:
             self._genesis -= 365 * 86400
-        self._steps: dict[str, list[float]] = {s: [] for s in UNIVERSE}  # price after each step
+        self._steps: dict[str, list[float]] = {s: [] for s in self.universe}  # price after each step
         self._state: dict | None = None
 
     # ---- clock ----
@@ -74,7 +77,7 @@ class SimFeed:
         return self._sim0 + (self._wall() - self._wall0) * self.speed
 
     def symbols(self) -> list[str]:
-        return list(UNIVERSE)
+        return list(self.universe)
 
     # ---- generation ----
     def _init_state(self) -> dict:
@@ -84,8 +87,8 @@ class SimFeed:
             "regime": 0.0,  # market drift per step
             "regime_left": 0,
             "vol": 1.0,  # volatility multiplier shared by the market
-            "log": {s: 0.0 for s in UNIVERSE},  # log price minus log anchor
-            "drift": {s: 0.0 for s in UNIVERSE},  # slow anchor drift (log)
+            "log": {s: 0.0 for s in self.universe},  # log price minus log anchor
+            "drift": {s: 0.0 for s in self.universe},  # slow anchor drift (log)
             "n": 0,
         }
 
@@ -105,20 +108,22 @@ class SimFeed:
             # Volatility clusters: it wanders and is pulled back to 1.
             st["vol"] = min(2.6, max(0.5, st["vol"] + 0.03 * (1.0 - st["vol"]) + 0.055 * rng.gauss(0, 1)))
             market = rng.gauss(0, 1)
-            for sym, (_, hourly_vol, beta) in UNIVERSE.items():
+            for sym, (_, hourly_vol, beta) in self.universe.items():
                 sigma = hourly_vol / math.sqrt(STEPS_PER_BAR) * st["vol"]
                 shock = beta * market + math.sqrt(1 - beta * beta) * rng.gauss(0, 1)
                 # Pull back toward the anchor so prices stay in a sane range for years.
                 pull = -0.0009 * st["log"][sym]
                 st["log"][sym] += st["regime"] * beta + pull + sigma * shock
                 st["drift"][sym] += 0.0000015
-                anchor = UNIVERSE[sym][0]
+                anchor = self.universe[sym][0]
                 self._steps[sym].append(anchor * math.exp(st["drift"][sym] + st["log"][sym]))
             st["n"] += 1
 
     def _check(self, symbol: str) -> None:
-        if symbol not in UNIVERSE:
-            raise FeedError(f"the simulator has no {symbol}; it carries {', '.join(s.split('/')[0] for s in UNIVERSE)}")
+        if symbol not in self.universe:
+            raise FeedError(
+                f"the simulator has no {symbol}; it carries {', '.join(s.split('/')[0] for s in self.universe)}"
+            )
 
     def _step_index(self, t: float) -> int:
         """Number of whole steps finished at time t."""
@@ -138,7 +143,7 @@ class SimFeed:
         for i in range(first, done_bars):
             lo = i * STEPS_PER_BAR
             path = steps[lo : lo + STEPS_PER_BAR]
-            open_ = steps[lo - 1] if lo > 0 else UNIVERSE[symbol][0]
+            open_ = steps[lo - 1] if lo > 0 else self.universe[symbol][0]
             hourly.append(
                 Bar(
                     t=self._genesis + i * BAR,
@@ -158,6 +163,6 @@ class SimFeed:
         k = self._step_index(t)
         self._extend(k + 1)
         steps = self._steps[symbol]
-        prev = steps[k - 1] if k > 0 else UNIVERSE[symbol][0]
+        prev = steps[k - 1] if k > 0 else self.universe[symbol][0]
         frac = ((t - self._genesis) % STEP) / STEP
         return Quote(symbol=symbol, price=prev + (steps[k] - prev) * frac, t=t, simulated=True)

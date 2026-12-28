@@ -33,11 +33,25 @@ class Sizing:
     log: list[str] = field(default_factory=list)
 
 
+def _money(x: float) -> str:
+    from ..market.symbols import is_nse
+
+    if is_nse():
+        from ..words import inr
+
+        return inr(x)
+    return "$" + f"{x:,.2f}"
+
+
 def round_qty(qty: float, price: float) -> float:
     """Round down to a sensible number of decimals for the price, so a
     quantity reads well aloud: more decimals for expensive coins."""
     if qty <= 0:
         return 0.0
+    from ..market.symbols import is_nse
+
+    if is_nse():  # NSE cash shares trade in whole shares
+        return float(math.floor(qty + 1e-9))
     if price >= 10000:
         places = 5
     elif price >= 100:
@@ -77,13 +91,13 @@ def size_trade(
         log.append(f"quantity as asked: {q:g}")
     elif notional is not None:
         q = notional / entry
-        log.append(f"${notional:,.2f} / {entry:,.6g} = {q:.6g}")
+        log.append(f"{_money(notional)} / {entry:,.6g} = {q:.6g}")
     else:
         pct = limits.risk_per_trade_pct if risk_pct is None else risk_pct
         budget = equity * pct / 100.0
         q = budget / distance
-        log.append(f"risk {pct:g}% of ${equity:,.2f} = ${budget:,.2f}")
-        log.append(f"${budget:,.2f} / stop distance {distance:,.6g} = {q:.6g}")
+        log.append(f"risk {pct:g}% of {_money(equity)} = {_money(budget)}")
+        log.append(f"{_money(budget)} / stop distance {distance:,.6g} = {q:.6g}")
         if multiplier != 1.0:
             q *= multiplier
             log.append(f"weekly loss limit reached: size x {multiplier:g} = {q:.6g}")
@@ -95,6 +109,10 @@ def size_trade(
             log.append(f"cut to max_position_pct {limits.max_position_pct:g}% of equity = {q:.6g}")
     q = round_qty(q, entry)
     if q <= 0:
+        from ..market.symbols import is_nse
+
+        if is_nse():
+            raise SizingError("the size rounds to less than one share; the stop is too far away for this risk")
         raise SizingError("the size rounds to zero; the stop is too far away for this risk")
     risk_usd = q * distance
     return Sizing(

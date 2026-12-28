@@ -146,6 +146,9 @@ def normalize(text: str) -> str:
     t = text.lower().strip()
     t = t.replace("’", "'")
     t = re.sub(r"\$\s*(\d[\d,]*(?:\.\d+)?k?)", r"\1 dollars", t)
+    t = re.sub(r"(?:₹|\brs\.?|\binr\b)\s*(\d[\d,]*(?:\.\d+)?k?)", r"\1 rupees", t)
+    t = re.sub(r"(\d)\s*(?:lakhs?|lacs?)\b", r"\1 lakh", t)
+    t = re.sub(r"(\d+(?:\.\d+)?)\s*lakh\b", lambda m: _fmt(float(m.group(1)) * 100000), t)
     t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)  # 95,000 -> 95000
     t = re.sub(r"(\d+(?:\.\d+)?)\s*k\b", lambda m: _fmt(float(m.group(1)) * 1000), t)  # 95k -> 95000
     t = t.replace("%", " percent ")
@@ -157,7 +160,7 @@ def normalize(text: str) -> str:
     t = re.sub(r"\bstop[- ]loss\b", "stop", t)
     t = re.sub(r"(\d)\s*x\b", r"\1 r", t)  # "2x target" is said for 2R
     t = re.sub(r"(\d)r\b", r"\1 r", t)
-    t = re.sub(r"[^\w\s./'-]", " ", t)  # punctuation from speech-to-text
+    t = re.sub(r"[^\w\s./'&-]", " ", t)  # punctuation from speech-to-text
     t = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", t)  # full stops that are not decimals
     t = _FILLER.sub(" ", t)
     t = re.sub(r"\s+", " ", t).strip()
@@ -194,7 +197,7 @@ _CLOSE = re.compile(r"^(close|exit|get out of|get me out of|take off|dump|cover|
 # Words an order may contain besides its coin, size, stop and target.
 _ORDER_WORDS = frozenset(
     "buy long go get purchase bid enter put short sell me in into on a an the of with my some risk risking "
-    "stop target and to for here position worth coin coins size is".split()
+    "stop target and to for here position worth coin coins size is shares share stock stocks rupees rupee inr rs".split()
 )
 MAX_INFO_WORDS = 8
 # The same words anywhere in a sentence, for reading the direction of a question.
@@ -357,9 +360,13 @@ def understand(text: str, ctx: Context | None = None) -> Heard:
             return Heard(reply="I only place market orders, at the current price. Say it without a price to go now.")
 
         # Size: dollars, then risk percent, then a bare quantity.
-        m, body2 = _take(rf"({_NUM})\s*(?:dollars?|usd|usdt|bucks)\b(?:\s+(?:of|worth of|worth))?", body)
+        m, body2 = _take(
+            rf"(?:({_NUM})\s*(?:dollars?|usd|usdt|bucks|rupees?|inr|rs)\b|(?:rupees?|inr|rs)\s+({_NUM})\b)"
+            rf"(?:\s+(?:of|worth of|worth))?",
+            body,
+        )
         if m:
-            cmd.notional, body = float(m.group(1)), body2
+            cmd.notional, body = float(m.group(1) or m.group(2)), body2
         else:
             m, body2 = _take(
                 rf"(?:risk(?:ing)?\s*(?:of\s*)?({_NUM})\s*percent|({_NUM})\s*percent(?:\s*(?:of\s*)?risk)?)", body

@@ -273,6 +273,31 @@ class PaperBroker:
         self.save()
         return fill, trade
 
+    def seed_holdings(self, holdings: list[tuple[str, float, float]], cash: float, t: float) -> None:
+        """Start a new paper account holding the given (symbol, qty, avg_price)
+        rows plus cash. Only for a fresh account: an existing one is left alone."""
+        a = self.account
+        if a.positions or a.seen_client_ids:
+            raise OrderError("the paper account already exists; reset it before seeding holdings")
+        value = 0.0
+        for symbol, qty, avg in holdings:
+            if not (qty > 0 and avg > 0):
+                continue
+            a.positions[symbol] = Position(
+                symbol=symbol,
+                qty=float(qty),
+                avg_price=float(avg),
+                opened_t=t,
+                trade_id=uuid.uuid4().hex[:12],
+                entry_qty=float(qty),
+                setup="angelone holding",
+            )
+            value += qty * avg
+        equity = value + cash
+        a.cash = cash
+        a.starting_equity = a.peak_equity = a.day_start_equity = a.week_start_equity = equity
+        self.save()
+
     def close(
         self, symbol: str, price: float, t: float, *, fraction: float = 1.0, reason: str = "close", client_id: str = ""
     ):
@@ -282,6 +307,12 @@ class PaperBroker:
         if not 0 < fraction <= 1:
             raise OrderError("fraction must be between 0 and 1")
         qty = abs(pos.qty) if fraction >= 1 - 1e-9 else abs(pos.qty) * fraction
+        from ..market.symbols import is_nse
+
+        if is_nse() and fraction < 1 - 1e-9:
+            # Whole shares: "close half" of 5 shares sells 2 (at least 1).
+            qty = float(max(1, int(qty + 0.5)))
+            qty = min(qty, abs(pos.qty))
         return self.market(symbol, "sell" if pos.sign > 0 else "buy", qty, price, t, client_id=client_id, reason=reason)
 
     def set_stop(self, symbol: str, stop: float | None) -> None:
@@ -318,7 +349,14 @@ class PaperBroker:
         track the equity peak."""
         import datetime as dt
 
-        now = dt.datetime.fromtimestamp(t, dt.timezone.utc)
+        from ..market.symbols import is_nse
+
+        tz = dt.timezone.utc
+        if is_nse():
+            from zoneinfo import ZoneInfo
+
+            tz = ZoneInfo("Asia/Kolkata")  # an NSE trading day starts and ends in IST
+        now = dt.datetime.fromtimestamp(t, tz)
         day = now.strftime("%Y-%m-%d")
         iso = now.isocalendar()
         week = f"{iso[0]}-W{iso[1]:02d}"

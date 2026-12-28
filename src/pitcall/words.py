@@ -25,10 +25,37 @@ def qty(x: float) -> str:
 
 
 def usd(x: float) -> str:
-    """$1,204 / $50.25 / -$12.40"""
+    """$1,204 / $50.25 / -$12.40. In NSE mode: rupees, Indian grouping
+    (₹1,204 / ₹1,20,400 / -₹12.40)."""
+    from .market.symbols import is_nse
+
+    if is_nse():
+        return inr(x)
     sign = "-" if x < 0 else ""
     ax = abs(x)
     return f"{sign}${ax:,.0f}" if ax >= 1000 else f"{sign}${ax:,.2f}"
+
+
+def indian_group(text: str) -> str:
+    """ "120400" -> "1,20,400" (last three digits, then pairs)."""
+    whole, _, frac = text.partition(".")
+    if len(whole) > 3:
+        head, tail = whole[:-3], whole[-3:]
+        parts = []
+        while len(head) > 2:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            parts.insert(0, head)
+        whole = ",".join(parts) + "," + tail
+    return whole + ("." + frac if frac else "")
+
+
+def inr(x: float) -> str:
+    sign = "-" if x < 0 else ""
+    ax = abs(x)
+    body = f"{ax:.0f}" if ax >= 1000 else f"{ax:.2f}"
+    return f"{sign}₹{indian_group(body)}"
 
 
 def pct(x: float) -> str:

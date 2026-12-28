@@ -56,12 +56,12 @@ class Command:
     text: str = ""
 
 
-_NUM = r"\$?\d[\d,]*(?:\.\d+)?k?"
+_NUM = r"[\$₹]?\d[\d,]*(?:\.\d+)?k?"
 
 
 def number(text: str) -> float:
     """ "95,000" -> 95000.0, "95k" -> 95000.0, "$1,200.5" -> 1200.5"""
-    raw = text.strip().lower().replace(",", "").lstrip("$")
+    raw = text.strip().lower().replace(",", "").lstrip("$₹")
     mult = 1.0
     if raw.endswith("k"):
         raw, mult = raw[:-1], 1000.0
@@ -164,11 +164,11 @@ def parse_line(line: str) -> Command:
     seen: set[str] = set()
     while i < len(args):
         key = args[i].lower()
-        if key not in ("risk", "qty", "usd", "stop", "target"):
+        if key not in ("risk", "qty", "usd", "inr", "stop", "target"):
             raise CommandError(f"unknown word {args[i]!r} in a {verb} order")
-        if key in seen:
+        if ("usd" if key == "inr" else key) in seen:
             raise CommandError(f"{key} is given twice")
-        seen.add(key)
+        seen.add("usd" if key == "inr" else key)
         if i + 1 >= len(args):
             raise CommandError(f"{key} needs a value")
         val = args[i + 1]
@@ -178,7 +178,7 @@ def parse_line(line: str) -> Command:
             cmd.risk_pct = _positive(number(val[:-1]), "risk")
         elif key == "qty":
             cmd.qty = _positive(number(val), "the quantity")
-        elif key == "usd":
+        elif key in ("usd", "inr"):
             cmd.notional = _positive(number(val), "the amount")
         elif key == "stop":
             m = _STOP.match(val)
@@ -219,7 +219,9 @@ def format_line(cmd: Command) -> str:
         if cmd.qty is not None:
             parts += ["qty", _n(cmd.qty)]
         if cmd.notional is not None:
-            parts += ["usd", _n(cmd.notional)]
+            from .market.symbols import is_nse
+
+            parts += ["inr" if is_nse() else "usd", _n(cmd.notional)]
     if cmd.stop is not None:
         kind, value = cmd.stop
         word = {"price": _n(value), "atr": f"{_n(value)}atr", "pct": f"{_n(value)}%", "breakeven": "breakeven"}[kind]
